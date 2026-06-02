@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>S28_Assignments</title>
+  <meta name="description" content="One-click Copy page for sharing code." />
+  <style>
+    :root{
+      --bg: #f7fafc; --card:#ffffff; --text:#151923; --brand:#2563eb; --brand-2:#22c55e; --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace; --rounded:16px;
+    }
+    *{box-sizing:border-box}
+    body{margin:0; font-family: system-ui, -apple-system, Segoe UI, Roboto, Ubuntu, Cantarell, Noto Sans, Arial; color:var(--text); background:#f7fbff}
+    .wrap{max-width: 840px; margin: 28px auto; padding: 12px}
+    .card{background:var(--card); border-radius:var(--rounded); box-shadow:0 8px 24px rgba(16,24,40,.06); padding:18px}
+    h1{margin:2px 0 12px; font-size: clamp(22px, 3vw, 30px)}
+
+    .tools{display:flex; gap:10px; margin: 8px 0 12px}
+    button{appearance:none; border:0; border-radius:999px; padding:10px 16px; font-weight:700; cursor:pointer; background:var(--brand); color:#fff; transition:transform .05s ease}
+    button:active{transform:translateY(1px)}
+    .copied{background:var(--brand-2)!important}
+
+    .codewrap{position:relative}
+    pre{margin:0; background:#0b1220; color:#e4ecff; border-radius:12px; padding:14px; line-height:1.4; font-family:var(--mono); font-size:14px; overflow:auto; max-height:240px}
+    code{font-family:var(--mono)}
+
+    @media (prefers-color-scheme: dark){
+      body{background:#0b1220; color:#eef2ff}
+      .card{background:#0e1526; box-shadow:none}
+      pre{background:#050816; color:#dbe7ff}
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <h1>S28_Assignments</h1>
+
+      <div class="tools">
+        <button id="copyBtn" aria-label="Copy code">📋 Copy Code</button>
+      </div>
+
+      <div class="codewrap">
+        <pre id="code"><code>
+from machine import Pin, ADC
+import time
+import bluetooth
+import motion
+import dht
+
+motion.init()
+
+# ---------------- DHT22 SENSOR ----------------
+dht_sensor = dht.DHT22(Pin(12))
+
+# ---------------- MQ135 SENSOR ----------------
+mq135 = ADC(Pin(26))
+
+VCC = 3.3
+RL = 20000
+R0 = 30000
+
+# ---------------- SAFETY LIMITS ----------------
+TEMP_LIMIT = 32
+HUM_LIMIT = 80
+AIR_LIMIT = 1000
+
+# ---------------- BLE UUID ----------------
+_UART_UUID = bluetooth.UUID("6E400001-B5A3-F393-E0A9-E50E24DCCA9E")
+_UART_TX = (bluetooth.UUID("6E400003-B5A3-F393-E0A9-E50E24DCCA9E"), 0x0010)
+_UART_RX = (bluetooth.UUID("6E400002-B5A3-F393-E0A9-E50E24DCCA9E"), 0x0008)
+
+# ---------------- VARIABLES ----------------
+connected = False
+conn_handle = None
+tx_handle = None
+rx_handle = None
+last_send_time = time.ticks_ms()
+
+
+# ---------------- MQ135 READING FUNCTION ----------------
+def read_mq135_ppm():
+    adc_value = mq135.read_u16()
+    voltage = (adc_value / 65535) * VCC
+
+    if voltage <= 0:
+        return 0
+
+    rs = RL * ((VCC - voltage) / voltage)
+    ratio = rs / R0
+
+    if ratio <= 0:
+        return 0
+
+    ppm = 116.6020682 * (ratio ** -2.769034857)
+    return round(ppm, 2)
+
+
+# ---------------- SAFETY CHECK FUNCTION ----------------
+def get_safety_status(temperature, humidity, air_ppm):
+    if temperature > TEMP_LIMIT:
+        return 1, "DANGER: High Temp!"
+    elif humidity > HUM_LIMIT:
+        return 1, "DANGER: High Humidity!"
+    elif air_ppm > AIR_LIMIT:
+        return 1, "DANGER: Smoke Detected!"
+    else:
+        return 0, "Status: Normal"
+
+
+# ---------------- ADVERTISE FUNCTION ----------------
+def advertise():
+    name = b"PicoW_Robot"
+    adv = b"\x02\x01\x06" + bytes((len(name) + 1, 0x09)) + name
+    ble.gap_advertise(100, adv_data=adv)
+
+
+# ---------------- BLUETOOTH EVENT FUNCTION ----------------
+def ble_irq(event, data):
+    global connected, conn_handle
+
+    if event == 1:  # Connected
+        conn_handle = data[0]
+        connected = True
+        print("Connected")
+
+    elif event == 2:  # Disconnected
+        connected = False
+        conn_handle = None
+        motion.stop()
+        print("Disconnected")
+        advertise()
+
+    elif event == 3:  # Data received
+        incoming = ble.gatts_read(rx_handle).decode().strip()
+        print("Received:", incoming)
+
+        if incoming == "F":
+            motion.forward()
+        elif incoming == "B":
+            motion.backward()
+        elif incoming == "L":
+            motion.left()
+        elif incoming == "R":
+            motion.right()
+        elif incoming == "S":
+            motion.stop()
+
+
+# ---------------- BLUETOOTH SETUP ----------------
+ble = bluetooth.BLE()
+ble.active(True)
+ble.irq(ble_irq)
+
+((tx_handle, rx_handle),) = ble.gatts_register_services((
+    (_UART_UUID, (_UART_TX, _UART_RX)),
+))
+
+advertise()
+
+
+# ---------------- MAIN LOOP ----------------
+while True:
+    if connected:
+        if time.ticks_diff(time.ticks_ms(), last_send_time) > 2000:
+            dht_sensor.measure()
+
+            temperature = round(dht_sensor.temperature(), 1)
+            humidity = round(dht_sensor.humidity(), 1)
+            air_ppm = read_mq135_ppm()
+            safe_status, safety_message = get_safety_status(temperature, humidity, air_ppm)
+
+            message = "T:{},H:{},A:{},SAFE:{},MSG:{}".format(
+                temperature,
+                humidity,
+                air_ppm,
+                safe_status,
+                safety_message
+            )
+            ble.gatts_notify(conn_handle, tx_handle, message)
+            print(message)
+
+            last_send_time = time.ticks_ms()
+
+    time.sleep_ms(100)
+</code></pre>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const copyBtn = document.getElementById('copyBtn');
+    const codeEl = document.getElementById('code');
+
+    function getPlainCode(){
+      return codeEl.innerText.replace(/\n+$/,'');
+    }
+
+    async function copyCode(){
+      try{
+        await navigator.clipboard.writeText(getPlainCode());
+        copyBtn.classList.add('copied');
+        copyBtn.textContent = '✅ Copied!';
+        setTimeout(()=>{copyBtn.classList.remove('copied'); copyBtn.textContent='📋 Copy Code';}, 1800);
+      }catch(err){
+        const ta = document.createElement('textarea');
+        ta.value = getPlainCode();
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+        copyBtn.textContent = '✅ Copied!';
+        setTimeout(()=>{copyBtn.textContent='📋 Copy Code';}, 1800);
+      }
+    }
+
+    copyBtn.addEventListener('click', copyCode);
+  </script>
+</body>
+</html>
